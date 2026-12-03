@@ -1,21 +1,16 @@
-﻿import csv
+import json
+import os
 import re
 import time
 import urllib.parse
-import os
+import gspread
+from google.oauth2.service_account import Credentials
 from playwright.sync_api import sync_playwright
 
-# ================= CONFIGURACION =================
+# ==================== CONFIGURACION ====================
 CIUDADES = ["Badajoz", "Merida", "Caceres", "Montijo", "Puebla de la Calzada"]
 
 SECTORES = [
-    "empresas",
-    "tiendas",
-    "restaurantes",
-    "cafeterias",
-    "peluquerias",
-    "centros de estetica",
-    "gimnasios",
     "clinicas",
     "dentistas",
     "fisioterapia",
@@ -24,18 +19,46 @@ SECTORES = [
     "electricistas",
     "reformas",
     "carpinteria",
+    "peluquerias",
+    "centros de estetica",
+    "restaurantes",
     "inmobiliarias",
     "asesorias",
-    "abogados",
-    "academias",
     "veterinarios",
 ]
 
 BUSQUEDAS = [f"{sector} {ciudad}" for ciudad in CIUDADES for sector in SECTORES]
 MAX_RESULTADOS = 30
 TU_WEB_DEMO = "https://adrianalmdom24-ui.github.io/"
-ARCHIVO_SALIDA = "clientes_sin_web.csv"
-# =================================================
+NOMBRE_HOJA = "Clientes Sin Web - CRM"
+NOMBRE_PESTANA = "Leads"
+
+DOMINIOS_IGNORADOS = (
+    "google.", "facebook.com", "instagram.com", "linkedin.com", "twitter.com",
+    "x.com", "youtube.com", "tiktok.com", "paginasamarillas.es", "doctoralia.es",
+    "topdoctors.es", "habitissimo.es", "cronoshare.com", "milanuncios.com",
+    "wallapop.com", "infocif.es", "einforma.com", "axesor.es", "yelp.",
+    "tripadvisor.", "foursquare.com", "waze.com", "bing.com", "duckduckgo.com",
+)
+# =======================================================
+
+
+def conectar_sheets():
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    creds_env = os.environ.get("GOOGLE_CREDENTIALS_JSON")
+    if creds_env:
+        info = json.loads(creds_env)
+        creds = Credentials.from_service_account_info(info, scopes=scopes)
+    else:
+        creds = Credentials.from_service_account_file("credenciales.json", scopes=scopes)
+
+    gc = gspread.authorize(creds)
+    sh = gc.open(NOMBRE_HOJA)
+    return sh.worksheet(NOMBRE_PESTANA)
+
 
 def limpiar_telefono_es(tel_raw: str) -> str:
     digitos = re.sub(r"\D", "", tel_raw)
@@ -45,129 +68,154 @@ def limpiar_telefono_es(tel_raw: str) -> str:
         return "34" + digitos
     return ""
 
-def crear_link_whatsapp(nombre: str, telefono_es: str) -> str:
-    if not telefono_es.startswith(("346", "347")):
-        return ""
-    mensaje = (
-        f"Hola, buenas tardes. Vi la ficha de {nombre} en Google Maps y teneis muy buenas resenas, "
-        f"pero note que aun no teneis pagina web propia. Me dedico al diseno web y he preparado "
-        f"un ejemplo visual de como quedaria vuestra web para que os pidan cita directo por WhatsApp: "
-        f"{TU_WEB_DEMO} - Si os encaja, os la dejo publicada completa en 48h por 59 euros sin compromiso. "
-        f"Os gustaria echarle un ojo?"
-    )
-    return f"https://wa.me/{telefono_es}?text={urllib.parse.quote(mensaje)}"
+
+def buscar_web_oculta(context, nombre: str, ciudad: str) -> str:
+    query = urllib.parse.quote(f'"{nombre}" {ciudad}')
+    url = f"https://html.duckduckgo.com/html/?q={query}"
+    page_check = context.new_page()
+    try:
+        page_check.goto(url, timeout=10000)
+        enlaces = page_check.locator("a.result__a").all()[:5]
+        for a in enlaces:
+            href = a.get_attribute("href") or ""
+            if "uddg=" in href:
+                parsed = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+                href = parsed.get("uddg", [""])[0]
+            if not href.startswith("http"):
+                continue
+            dominio = urllib.parse.urlparse(href).netloc.lower()
+            if dominio and not any(ign in dominio for ign in DOMINIOS_IGNORADOS):
+                return href
+    except Exception:
+        pass
+    finally:
+        page_check.close()
+    return ""
+
 
 def main():
-    telefonos_existentes = set()
-    if os.path.exists(ARCHIVO_SALIDA):
-        with open(ARCHIVO_SALIDA, mode="r", encoding="utf-8-sig") as f:
-            reader = csv.DictReader(f, delimiter=";")
-            for row in reader:
-                if row.get("Telefono"):
-                    telefonos_existentes.add(row["Telefono"])
+    ws = conectar_sheets()
+    registros = ws.get_all_records()
+    telefonos_guardados = {str(r.get("Telefono", "")).strip() for r in registros if r.get("Telefono")}
+    urls_guardadas = {str(r.get("Maps_URL", "")).strip() for r in registros if r.get("Maps_URL")}
 
-    with open(ARCHIVO_SALIDA, mode="a", newline="", encoding="utf-8-sig") as f:
-        campos = ["Busqueda", "Negocio", "Valoracion", "Telefono", "Tipo", "Web_Actual", "Link_WhatsApp", "Maps_URL"]
-        writer = csv.DictWriter(f, fieldnames=campos, delimiter=";")
-        if os.path.getsize(ARCHIVO_SALIDA) == 0:
-            writer.writeheader()
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(locale="es-ES")
+        page = context.new_page()
 
-        with sync_playwright() as p:
-            browser = p.chromium.launch(channel="chrome", headless=False)
-            context = browser.new_context(locale="es-ES")
-            page = context.new_page()
+        for busqueda_actual in BUSQUEDAS:
+            print(f"\n--- Buscando: {busqueda_actual} ---")
+            query_encoded = urllib.parse.quote(busqueda_actual)
+            try:
+                page.goto(f"https://www.google.com/maps/search/{query_encoded}", timeout=30000)
+            except Exception as e:
+                print(f"Error cargando '{busqueda_actual}': {e}")
+                continue
 
-            for busqueda_actual in BUSQUEDAS:
-                print(f"\n--- Iniciando busqueda: {busqueda_actual} ---")
-                urls_vistas = set()
-
-                url_busqueda = f"https://www.google.com/maps/search/{urllib.parse.quote(busqueda_actual)}?hl=es"
-                print(f"Abriendo Google Maps para: {busqueda_actual}...")
-                page.goto(url_busqueda, timeout=60000)
-
-                try:
-                    boton_cookies = page.locator("button:has-text('Aceptar todo'), button:has-text('Accept all')").first
-                    if boton_cookies.is_visible(timeout=4000):
-                        boton_cookies.click()
-                        time.sleep(1.5)
-                except Exception:
-                    pass
-
-                page.wait_for_selector("div[role='feed']", timeout=15000)
-                feed = page.locator("div[role='feed']")
-
-                print("Cargando listado de negocios...")
-                for _ in range(5): # Reducido para mayor agilidad
-                    feed.evaluate("el => el.scrollTop = el.scrollHeight")
+            try:
+                boton_cookies = page.locator("button:has-text('Aceptar todo')").first
+                if boton_cookies.is_visible(timeout=3000):
+                    boton_cookies.click()
                     time.sleep(1)
+            except Exception:
+                pass
 
-                enlaces = []
-                for t in page.locator("a[href*='/maps/place/']").all():
-                    href = t.get_attribute("href")
-                    if href and href not in urls_vistas:
-                        urls_vistas.add(href)
+            enlaces = []
+            intentos_scroll = 0
+            while len(enlaces) < MAX_RESULTADOS and intentos_scroll < 12:
+                for item in page.locator("a[href*='/maps/place/']").all():
+                    href = item.get_attribute("href")
+                    if href and href not in enlaces:
                         enlaces.append(href)
                     if len(enlaces) >= MAX_RESULTADOS:
                         break
+                try:
+                    page.locator("div[role='feed']").first.evaluate("el => el.scrollBy(0, 1500)")
+                except Exception:
+                    page.mouse.wheel(0, 1500)
+                time.sleep(1.5)
+                intentos_scroll += 1
 
-                print(f"Analizando {len(enlaces)} negocios encontrados para {busqueda_actual}...\n")
+            ciudad_actual = busqueda_actual.split()[-1]
 
-                for idx, link in enumerate(enlaces, start=1):
+            for idx, link in enumerate(enlaces, start=1):
+                if link in urls_guardadas:
+                    continue
+
+                try:
+                    page.goto(link, timeout=15000)
+                    page.wait_for_selector("h1", timeout=8000)
+                    time.sleep(1)
+
+                    nombre = page.locator("h1").first.inner_text().strip()
+                    if not nombre:
+                        continue
+
+                    if page.locator("a[data-item-id='authority']").count() > 0:
+                        continue
+
+                    tel_loc = page.locator("button[data-item-id^='phone:tel:']").first
+                    if tel_loc.count() == 0:
+                        continue
+
+                    tel_attr = tel_loc.get_attribute("data-item-id") or ""
+                    telefono_limpio = limpiar_telefono_es(tel_attr)
+                    if not telefono_limpio or telefono_limpio in telefonos_guardados:
+                        continue
+
+                    web_oculta = buscar_web_oculta(context, nombre, ciudad_actual)
+                    if web_oculta:
+                        print(f"[{idx}/{len(enlaces)}] - Descartado (tiene web oculta: {web_oculta})")
+                        continue
+
+                    valoracion = ""
                     try:
-                        page.goto(link, timeout=30000)
-                        page.wait_for_selector("h1", timeout=8000)
-                        time.sleep(0.5)
+                        val_loc = page.locator("div.F7nice span[aria-hidden='true']").first
+                        if val_loc.count() > 0:
+                            valoracion = val_loc.inner_text().strip()
+                    except Exception:
+                        pass
 
-                        nombre = page.locator("h1").first.inner_text().strip()
+                    es_movil = telefono_limpio[2] in ("6", "7")
+                    if es_movil:
+                        tipo = "WhatsApp directo"
+                        mensaje = (
+                            f"Hola, buenas. Vi la ficha de {nombre} en Google Maps y teneis "
+                            f"muy buenas resenas, pero note que aun no teneis pagina web propia. "
+                            f"Me dedico al diseno web para negocios locales y he preparado un ejemplo "
+                            f"de como quedaria vuestra web: {TU_WEB_DEMO} "
+                            f"Nos adaptamos a lo que necesite cada negocio sin compromiso. ¿Os gustaria echarle un vistazo?"
+                        )
+                        link_wa = f"https://wa.me/{telefono_limpio}?text={urllib.parse.quote(mensaje)}"
+                    else:
+                        tipo = "Solo fijo (llamar)"
+                        link_wa = ""
 
-                        web = ""
-                        web_el = page.locator("a[data-item-id='authority']").first
-                        if web_el.count() > 0:
-                            web = web_el.get_attribute("href") or ""
+                    ws.append_row(
+                        [
+                            busqueda_actual,
+                            nombre,
+                            valoracion,
+                            telefono_limpio,
+                            tipo,
+                            "NO",
+                            "Pendiente",
+                            link_wa,
+                            link,
+                        ],
+                        value_input_option="USER_ENTERED",
+                    )
 
-                        es_solo_red = any(r in web.lower() for r in ["instagram.com", "facebook.com", "linktr.ee"])
-                        if web and not es_solo_red:
-                            # print(f"[{idx}/{len(enlaces)}] DESCARTADO (ya tiene web): {nombre}")
-                            continue
+                    telefonos_guardados.add(telefono_limpio)
+                    urls_guardadas.add(link)
+                    print(f"[{idx}/{len(enlaces)}] + GUARDADO EN SHEETS: {nombre} ({telefono_limpio})")
 
-                        telefono_raw = ""
-                        tel_el = page.locator("button[data-item-id^='phone:']").first
-                        if tel_el.count() > 0:
-                            telefono_raw = tel_el.inner_text().strip()
+                except Exception as e:
+                    print(f"[{idx}/{len(enlaces)}] Error leyendo ficha: {e}")
 
-                        telefono_limpio = limpiar_telefono_es(telefono_raw)
-                        if not telefono_limpio or telefono_limpio in telefonos_existentes:
-                            # print(f"[{idx}/{len(enlaces)}] DESCARTADO (sin telefono valido o duplicado): {nombre}")
-                            continue
+        browser.close()
 
-                        rating = ""
-                        rating_el = page.locator("div.F7nice span[aria-hidden='true']").first
-                        if rating_el.count() > 0:
-                            rating = rating_el.inner_text().strip()
 
-                        link_wa = crear_link_whatsapp(nombre, telefono_limpio)
-                        tipo_contacto = "WhatsApp directo" if link_wa else "Solo fijo (llamar)"
-
-                        nuevo_lead = {
-                            "Busqueda": busqueda_actual,
-                            "Negocio": nombre,
-                            "Valoracion": rating,
-                            "Telefono": telefono_limpio,
-                            "Tipo": tipo_contacto,
-                            "Web_Actual": web if web else "NINGUNA",
-                            "Link_WhatsApp": link_wa,
-                            "Maps_URL": link
-                        }
-                        writer.writerow(nuevo_lead)
-                        f.flush()
-                        telefonos_existentes.add(telefono_limpio)
-                        print(f"[{idx}/{len(enlaces)}] + LEAD GUARDADO: {nombre} ({telefono_limpio}) -> {tipo_contacto}")
-
-                    except Exception as e:
-                        print(f"[{idx}/{len(enlaces)}] Error leyendo ficha: {e}")
-
-            browser.close()
-
-    print(f"\nListo. Se han procesado las busquedas y guardado en '{ARCHIVO_SALIDA}'.")
 if __name__ == "__main__":
     main()
