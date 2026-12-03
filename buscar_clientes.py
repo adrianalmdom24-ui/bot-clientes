@@ -33,10 +33,20 @@ TU_WEB_DEMO = "https://adrianalmdom24-ui.github.io/"
 NOMBRE_HOJA = "Clientes Sin Web - CRM"
 NOMBRE_PESTANA = "Leads"
 
+PLATAFORMAS_EXTERNAS = (
+    "doctoralia.es",
+    "topdoctors.es",
+    "treatwell.es",
+    "booksy.com",
+    "saludonnet.com",
+    "isalud.com",
+    "habitissimo.es",
+    "cronoshare.com",
+)
+
 DOMINIOS_IGNORADOS = (
     "google.", "facebook.com", "instagram.com", "linkedin.com", "twitter.com",
-    "x.com", "youtube.com", "tiktok.com", "paginasamarillas.es", "doctoralia.es",
-    "topdoctors.es", "habitissimo.es", "cronoshare.com", "milanuncios.com",
+    "x.com", "youtube.com", "tiktok.com", "paginasamarillas.es", "milanuncios.com",
     "wallapop.com", "infocif.es", "einforma.com", "axesor.es", "yelp.",
     "tripadvisor.", "foursquare.com", "waze.com", "bing.com", "duckduckgo.com",
 )
@@ -69,10 +79,25 @@ def limpiar_telefono_es(tel_raw: str) -> str:
     return ""
 
 
-def buscar_web_oculta(context, nombre: str, ciudad: str) -> str:
+def detectar_plataforma(url: str) -> str:
+    dominio = urllib.parse.urlparse(url).netloc.lower()
+    for plat in PLATAFORMAS_EXTERNAS:
+        if plat in dominio:
+            return plat
+    return ""
+
+
+def revisar_web_externa(context, nombre: str, ciudad: str) -> tuple[str, str]:
+    """
+    Devuelve (estado, detalle):
+    - ("WEB_PROPIA", url) si ya tiene web propia
+    - ("PLATAFORMA", nombre_plataforma) si solo usa Doctoralia/Booksy/etc.
+    - ("NINGUNA", "") si no tiene nada
+    """
     query = urllib.parse.quote(f'"{nombre}" {ciudad}')
     url = f"https://html.duckduckgo.com/html/?q={query}"
     page_check = context.new_page()
+    plataforma_detectada = ""
     try:
         page_check.goto(url, timeout=10000)
         enlaces = page_check.locator("a.result__a").all()[:5]
@@ -83,14 +108,24 @@ def buscar_web_oculta(context, nombre: str, ciudad: str) -> str:
                 href = parsed.get("uddg", [""])[0]
             if not href.startswith("http"):
                 continue
+
+            plat = detectar_plataforma(href)
+            if plat:
+                if not plataforma_detectada:
+                    plataforma_detectada = plat
+                continue
+
             dominio = urllib.parse.urlparse(href).netloc.lower()
             if dominio and not any(ign in dominio for ign in DOMINIOS_IGNORADOS):
-                return href
+                return ("WEB_PROPIA", href)
     except Exception:
         pass
     finally:
         page_check.close()
-    return ""
+
+    if plataforma_detectada:
+        return ("PLATAFORMA", plataforma_detectada)
+    return ("NINGUNA", "")
 
 
 def main():
@@ -152,8 +187,15 @@ def main():
                     if not nombre:
                         continue
 
-                    if page.locator("a[data-item-id='authority']").count() > 0:
-                        continue
+                    # Comprobar boton web en la ficha de Google Maps
+                    plataforma_ficha = ""
+                    web_btn = page.locator("a[data-item-id='authority']").first
+                    if web_btn.count() > 0:
+                        href_ficha = web_btn.get_attribute("href") or ""
+                        plataforma_ficha = detectar_plataforma(href_ficha)
+                        if not plataforma_ficha:
+                            # Tiene web propia en Google Maps -> descartar
+                            continue
 
                     tel_loc = page.locator("button[data-item-id^='phone:tel:']").first
                     if tel_loc.count() == 0:
@@ -164,10 +206,13 @@ def main():
                     if not telefono_limpio or telefono_limpio in telefonos_guardados:
                         continue
 
-                    web_oculta = buscar_web_oculta(context, nombre, ciudad_actual)
-                    if web_oculta:
-                        print(f"[{idx}/{len(enlaces)}] - Descartado (tiene web oculta: {web_oculta})")
+                    estado_web, detalle_web = revisar_web_externa(context, nombre, ciudad_actual)
+                    if estado_web == "WEB_PROPIA":
+                        print(f"[{idx}/{len(enlaces)}] - Descartado (tiene web oculta: {detalle_web})")
                         continue
+
+                    plataforma_final = plataforma_ficha or (detalle_web if estado_web == "PLATAFORMA" else "")
+                    valor_columna_web = f"Plataforma ({plataforma_final})" if plataforma_final else "NO"
 
                     valoracion = ""
                     try:
@@ -180,13 +225,25 @@ def main():
                     es_movil = telefono_limpio[2] in ("6", "7")
                     if es_movil:
                         tipo = "WhatsApp directo"
-                        mensaje = (
-                            f"Hola, buenas. Vi la ficha de {nombre} en Google Maps y teneis "
-                            f"muy buenas resenas, pero note que aun no teneis pagina web propia. "
-                            f"Me dedico al diseno web para negocios locales y he preparado un ejemplo "
-                            f"de como quedaria vuestra web: {TU_WEB_DEMO} "
-                            f"Nos adaptamos a lo que necesite cada negocio sin compromiso. ¿Os gustaria echarle un vistazo?"
-                        )
+                        if plataforma_final:
+                            mensaje = (
+                                f"Hola, buenas. Vi la ficha de {nombre} en Google Maps y tenéis "
+                                f"muy buenas reseñas. Me fijé en que ahora mismo solo usáis plataformas externas "
+                                f"donde os muestran a la competencia al lado y tenéis pagos mensuales. "
+                                f"Me dedico al diseño web para negocios locales y he preparado un ejemplo "
+                                f"de cómo quedaría vuestra propia web (pago único desde 59 €, sin cuotas mensuales): "
+                                f"{TU_WEB_DEMO}\n\n"
+                                f"Nos adaptamos a lo que necesitéis sin compromiso. ¿Os gustaría echarle un vistazo?"
+                            )
+                        else:
+                            mensaje = (
+                                f"Hola, buenas. Vi la ficha de {nombre} en Google Maps y tenéis "
+                                f"muy buenas reseñas, pero noté que aún no tenéis página web propia. "
+                                f"Me dedico al diseño web para negocios locales y he preparado un ejemplo "
+                                f"de cómo quedaría vuestra web (pago único desde 59 €, sin cuotas mensuales): "
+                                f"{TU_WEB_DEMO}\n\n"
+                                f"Nos adaptamos a lo que necesite cada negocio sin compromiso. ¿Os gustaría echarle un vistazo?"
+                            )
                         link_wa = f"https://wa.me/{telefono_limpio}?text={urllib.parse.quote(mensaje)}"
                     else:
                         tipo = "Solo fijo (llamar)"
@@ -199,7 +256,7 @@ def main():
                             valoracion,
                             telefono_limpio,
                             tipo,
-                            "NO",
+                            valor_columna_web,
                             "Pendiente",
                             link_wa,
                             link,
@@ -209,7 +266,7 @@ def main():
 
                     telefonos_guardados.add(telefono_limpio)
                     urls_guardadas.add(link)
-                    print(f"[{idx}/{len(enlaces)}] + GUARDADO EN SHEETS: {nombre} ({telefono_limpio})")
+                    print(f"[{idx}/{len(enlaces)}] + GUARDADO EN SHEETS: {nombre} ({telefono_limpio}) [{valor_columna_web}]")
 
                 except Exception as e:
                     print(f"[{idx}/{len(enlaces)}] Error leyendo ficha: {e}")
